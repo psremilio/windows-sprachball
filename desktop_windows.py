@@ -12,8 +12,10 @@ import subprocess
 import threading
 import time
 
+import desktop_i18n as i18n
+
 if os.name != "nt":
-    raise RuntimeError("Windows erforderlich")
+    raise RuntimeError(i18n.t("win_required"))
 
 u = c.WinDLL("user32", use_last_error=True)
 k = c.WinDLL("kernel32", use_last_error=True)
@@ -115,7 +117,7 @@ def focus_for(root):
 def message(hwnd, msg):
     out = c.c_size_t()
     if not u.SendMessageTimeoutW(hwnd, msg, 0, 0, 0x0002, 500, c.byref(out)):
-        raise RuntimeError("Zielfeld antwortet nicht; bitte selbst einfügen.")
+        raise RuntimeError(i18n.t("win_target_no_reply"))
     return out.value
 
 
@@ -185,11 +187,11 @@ def clipboard_copy(text, owner=0):
     data = (text + "\0").encode("utf-16-le")
     handle = k.GlobalAlloc(0x0042, len(data))  # GMEM_MOVEABLE | ZEROINIT
     if not handle:
-        raise RuntimeError("Zwischenablage-Speicher fehlt")
+        raise RuntimeError(i18n.t("win_clip_no_mem"))
     ptr = k.GlobalLock(handle)
     if not ptr:
         k.GlobalFree(handle)
-        raise RuntimeError("Zwischenablage-Speicher nicht verfügbar")
+        raise RuntimeError(i18n.t("win_clip_lock_failed"))
     c.memmove(ptr, data, len(data))
     k.GlobalUnlock(handle)
     opened = False
@@ -200,9 +202,9 @@ def clipboard_copy(text, owner=0):
                 break
             time.sleep(0.02)
         if not opened:
-            raise RuntimeError("Zwischenablage ist belegt; erneut versuchen")
+            raise RuntimeError(i18n.t("win_clip_busy"))
         if not u.EmptyClipboard() or not u.SetClipboardData(13, handle):
-            raise RuntimeError("Kopieren fehlgeschlagen")
+            raise RuntimeError(i18n.t("win_clip_failed"))
         handle = None  # Clipboard owns the allocation now.
     finally:
         if opened:
@@ -213,10 +215,10 @@ def clipboard_copy(text, owner=0):
 
 def paste_target(target, text, owner=0):
     if not target or target.backend != "native" or not validate(target):
-        raise RuntimeError("Zielfeld nicht mehr sicher. Text kopieren und selbst einfügen.")
+        raise RuntimeError(i18n.t("win_target_unsafe"))
     clipboard_copy(text, owner)
     if not u.SetForegroundWindow(target.root):
-        raise RuntimeError("Ziel kann nicht aktiviert werden. Text wurde kopiert.")
+        raise RuntimeError(i18n.t("win_target_activate"))
     time.sleep(0.12)
     if focus_for(target.root) != target.control:
         # Some native windows do not restore their child focus on activation.
@@ -228,23 +230,23 @@ def paste_target(target, text, owner=0):
         attached = False
         try:
             if not target_thread or not validate(target) or u.GetForegroundWindow() != target.root:
-                raise RuntimeError("Ziel hat sich geändert. Text wurde kopiert.")
+                raise RuntimeError(i18n.t("win_target_changed"))
             if caller_thread != target_thread:
                 attached = bool(u.AttachThreadInput(caller_thread, target_thread, True))
                 if not attached:
-                    raise RuntimeError("Zielfeld-Fokus kann nicht sicher verbunden werden. Text wurde kopiert.")
+                    raise RuntimeError(i18n.t("win_focus_attach"))
             if not validate(target) or u.GetForegroundWindow() != target.root:
-                raise RuntimeError("Ziel hat sich geändert. Text wurde kopiert.")
+                raise RuntimeError(i18n.t("win_target_changed"))
             u.SetFocus(target.control)
         finally:
             if attached:
                 # Always detach, including validation/timeout/error branches.
                 if not u.AttachThreadInput(caller_thread, target_thread, False):
-                    raise RuntimeError("Zielfeld-Fokusverbindung konnte nicht bestätigt getrennt werden. Text wurde kopiert; bitte selbst einfügen.")
+                    raise RuntimeError(i18n.t("win_focus_detach"))
         time.sleep(0.04)
     if (u.GetForegroundWindow() != target.root or focus_for(target.root) != target.control
             or not validate(target)):
-        raise RuntimeError("Fokus hat sich geändert. Text wurde kopiert; bitte selbst einfügen.")
+        raise RuntimeError(i18n.t("win_focus_changed"))
     # Directed WM_PASTE cannot type into a different foreground window on a race.
     message(target.control, 0x302)
 
@@ -361,24 +363,24 @@ def _uia(action, **data):
         if action == "deliver" and "UIA-WRITE-ATTEMPT" not in (proc.stderr or ""):
             # The helper died before any write: field unchanged, copying is safe.
             return {"ok": False, "attempted": False}
-        raise RuntimeError("Windows-Zielprüfung nicht verfügbar")
+        raise RuntimeError(i18n.t("win_uia_unavailable"))
     return json.loads(proc.stdout)
 
 
 def _native_send(hwnd, msg, wparam=0, lparam=0):
     result = c.c_size_t()
     if not u.SendMessageTimeoutW(hwnd, msg, wparam, lparam, 0x0002, 500, c.byref(result)):
-        raise RuntimeError("Zielfeld antwortet nicht")
+        raise RuntimeError(i18n.t("win_native_no_reply"))
     return result.value
 
 
 def _native_value(target):
     """Read a bounded, validated native edit value."""
     if not validate(target):
-        raise RuntimeError("Zielfeld nicht mehr sicher")
+        raise RuntimeError(i18n.t("win_native_unsafe"))
     length = _native_send(target.control, 0x000E)  # WM_GETTEXTLENGTH
     if length > 65534:
-        raise RuntimeError("Zielfeld zu lang")
+        raise RuntimeError(i18n.t("win_native_too_long"))
     buf = c.create_unicode_buffer(length + 2)
     _native_send(target.control, 0x000D, len(buf), c.addressof(buf))  # WM_GETTEXT
     return buf.value
@@ -390,12 +392,12 @@ def _native_state(target):
     # RichEdit uses CR character offsets while WM_GETTEXT may expose CRLF.
     # Do not guess where an insertion belongs in an existing multiline value.
     if "\r" in value or "\n" in value:
-        raise RuntimeError("Mehrzeilige Auswahl nicht eindeutig")
+        raise RuntimeError(i18n.t("win_native_multiline"))
     start, end = w.DWORD(), w.DWORD()
     _native_send(target.control, 0x00B0, c.addressof(start), c.addressof(end))  # EM_GETSEL
     raw = value.encode("utf-16-le")
     if start.value > end.value or end.value * 2 > len(raw):
-        raise RuntimeError("Ungültige Auswahl")
+        raise RuntimeError(i18n.t("win_native_bad_sel"))
     # Reject a selection splitting a surrogate pair.
     before = raw[:start.value * 2].decode("utf-16-le")
     after = raw[end.value * 2:].decode("utf-16-le")
@@ -422,15 +424,15 @@ def _native_focus(target):
             u.SetFocus(target.control)
         finally:
             if attached and not u.AttachThreadInput(caller, thread, False):
-                raise RuntimeError("Fokusverbindung nicht getrennt")
+                raise RuntimeError(i18n.t("win_native_detach"))
     return bool(u.GetForegroundWindow() == target.root and focus_for(target.root) == target.control
                 and validate(target))
 
 
 def _deliver_native(target, text):
     """Directed EM_REPLACESEL avoids modifying or saving the clipboard at all."""
-    failed = {"status": "error", "message": "Zielfeld nicht sicher erreichbar. Text bleibt im Fenster erhalten.", "verified": False}
-    uncertain = {"status": "probable", "message": "Einfügen konnte nicht überprüft werden. Bitte Zielfeld prüfen.", "verified": False}
+    failed = {"status": "error", "message": i18n.t("win_deliver_unreachable"), "verified": False}
+    uncertain = {"status": "probable", "message": i18n.t("win_deliver_uncertain"), "verified": False}
     attempted = False
     try:
         if not _native_focus(target):
@@ -448,7 +450,7 @@ def _deliver_native(target, text):
         _native_send(target.control, 0x00C2, 1, c.addressof(payload))  # EM_REPLACESEL
         time.sleep(0.05)
         if validate(target) and _native_value(target) == expected:
-            return {"status": "inserted", "message": "Text eingefügt.", "verified": True}
+            return {"status": "inserted", "message": i18n.t("win_deliver_inserted"), "verified": True}
         return uncertain
     except Exception:
         return uncertain if attempted else failed
@@ -459,11 +461,12 @@ def deliver_text(target, text, owner=0):
     def copied():
         try:
             clipboard_copy(text, owner)
-            return {"status": "copied", "message": "Text kopiert – Strg+V.", "verified": False}
+            paste_key = i18n.format_hotkey("Ctrl+V")
+            return {"status": "copied", "message": i18n.t("win_deliver_copied", paste_shortcut=paste_key), "verified": False}
         except Exception:
-            return {"status": "error", "message": "Einfügen und Kopieren fehlgeschlagen. Text bleibt im Fenster erhalten.", "verified": False}
+            return {"status": "error", "message": i18n.t("win_deliver_copy_failed"), "verified": False}
     if not text:
-        return {"status": "error", "message": "Kein Text zum Einfügen.", "verified": False}
+        return {"status": "error", "message": i18n.t("win_deliver_empty"), "verified": False}
     if target and target.backend == "native":
         outcome = _deliver_native(target, text)
         # A rejected target has not been modified. Retain the dictated text for
@@ -478,21 +481,21 @@ def deliver_text(target, text, owner=0):
         outcome = _uia("deliver", root=target.root, pid=target.pid,
                        element_pid=target.element_pid, runtime_id=list(target.runtime_id), text=text)
         if outcome.get("ok") and outcome.get("verified"):
-            return {"status": "inserted", "message": "Text eingefügt.", "verified": True}
+            return {"status": "inserted", "message": i18n.t("win_deliver_inserted"), "verified": True}
         if outcome.get("attempted"):
-            return {"status": "probable", "message": "Einfügen konnte nicht überprüft werden. Bitte Zielfeld prüfen.", "verified": False}
+            return {"status": "probable", "message": i18n.t("win_deliver_uncertain"), "verified": False}
         return copied()
     except Exception:
         # A timeout or process error can happen after SetValue: do not invite a
         # duplicate paste when the effect is unknown.
-        return {"status": "probable", "message": "Einfügen konnte nicht überprüft werden. Bitte Zielfeld prüfen.", "verified": False}
+        return {"status": "probable", "message": i18n.t("win_deliver_uncertain"), "verified": False}
 
 
 class Hotkey:
     """Explicit supported shortcut, MOD_NOREPEAT; owns its message thread."""
     def __init__(self, callback, shortcut="Ctrl+Alt+F9"):
         self.shortcut = shortcut
-        self.vk = {"Ctrl+Alt+F9":0x78, "Ctrl+Alt+Space":0x20}[shortcut]
+        self.vk = {"Ctrl+Alt+F9": 0x78, "Ctrl+Alt+Space": 0x20}[shortcut]
         self.callback = callback
         self.thread_id = None
         self.error = None
@@ -500,7 +503,7 @@ class Hotkey:
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
         if not self.ready.wait(3):
-            raise RuntimeError("Shortcut-Registrierung antwortet nicht")
+            raise RuntimeError(i18n.t("win_hotkey_timeout"))
         if self.error:
             raise RuntimeError(self.error)
 
@@ -508,8 +511,8 @@ class Hotkey:
         self.thread_id = k.GetCurrentThreadId()
         if not u.RegisterHotKey(None, 1, 0x4000 | 0x0001 | 0x0002, self.vk):
             code = c.get_last_error()
-            label = self.shortcut.replace("Ctrl", "Strg").replace("Space", "Leertaste")
-            self.error = f"{label}: Shortcut nicht registriert (Windows-Fehler {code}). Aufnahme über den Ball starten."
+            label = i18n.format_hotkey(self.shortcut)
+            self.error = i18n.t("win_hotkey_failed", shortcut=label, code=code)
             self.ready.set()
             return
         self.ready.set()

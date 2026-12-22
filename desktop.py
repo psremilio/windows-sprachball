@@ -1,28 +1,47 @@
-"""Windows-Sprachball: edge-docked local voice dictation bar for Windows.
+"""Windows Sprachball: edge-docked local voice dictation bar for Windows.
 
 python desktop.py
 python desktop.py --test-mode --fixture-audio OWN_TEST.wav --data-dir LOCAL --agent-inbox ISOLATED
-Stop automatically transcribes and inserts; export/handoff remains explicit.
+Stop automatically transcribes and inserts; optional audio export remains explicit.
 """
 import argparse
 import ctypes
 import hashlib
 import json
 import math
-import time
 import os
 from pathlib import Path
 import queue
 import threading
+import time
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-from desktop_core import (Store, Capture, audio_devices, handoff,
-                          cost_info, DEFAULT_INBOX, atomic_json, transcribe_automatic)
+import desktop_i18n as i18n
+from desktop_core import (
+    Store,
+    Capture,
+    SetupError,
+    audio_devices,
+    handoff,
+    cost_info,
+    DEFAULT_INBOX,
+    atomic_json,
+    transcribe_automatic,
+    export_dir_configured,
+    runtime_status,
+    setup_hint_key,
+)
 import desktop_windows as win
 
 
-DEFAULT_SETTINGS = {"mode": "auto", "threshold_seconds": 60.0, "chunk_seconds": 60.0}
+DEFAULT_SETTINGS = {
+    "mode": "auto",
+    "threshold_seconds": 60.0,
+    "chunk_seconds": 60.0,
+    "ui_language": None,
+    "spoken_language": None,
+}
 DEFAULT_DOCK = {"edge": "right", "collapsed": False, "y": 160, "anchor_x": None}
 
 CHROMA_KEY = "#010203"
@@ -51,10 +70,10 @@ def dock_size(collapsed):
 
 def _finite_int(value):
     if isinstance(value, bool):
-        raise ValueError("Bool ist keine Koordinate.")
+        raise ValueError(i18n.t("err_bool_coord"))
     number = float(value)
     if not math.isfinite(number):
-        raise ValueError("Koordinate muss endlich sein.")
+        raise ValueError(i18n.t("err_finite_coord"))
     return int(round(number))
 
 
@@ -121,11 +140,29 @@ def place_toast(dock_x, dock_y, dock_w, dock_h, toast_w, toast_h, edge, work_are
 def positive_seconds(value):
     number = float(value)
     if not math.isfinite(number) or number <= 0:
-        raise ValueError("Sekunden müssen eine positive endliche Zahl sein.")
+        raise ValueError(i18n.t("err_positive_seconds"))
     return number
 
 
-def load_settings(root, args):
+def effective_spoken_language(settings, env=None) -> str:
+    """Return active spoken language code ('auto' or ISO code).
+
+    Priority: explicit saved setting > SPRACHBALL_LANGUAGE env var > 'auto'.
+    """
+    saved = settings.get("spoken_language") if isinstance(settings, dict) else None
+    if isinstance(saved, str):
+        norm = i18n.normalize_spoken_language(saved)
+        if norm is not None:
+            return norm
+    source = os.environ if env is None else env
+    if "SPRACHBALL_LANGUAGE" in source:
+        norm = i18n.normalize_spoken_language(source["SPRACHBALL_LANGUAGE"])
+        if norm is not None:
+            return norm
+    return "auto"
+
+
+def load_settings(root, args=None):
     settings = dict(DEFAULT_SETTINGS)
     path = Path(root) / "settings.json"
     try:
@@ -137,13 +174,24 @@ def load_settings(root, args):
                 settings[key] = positive_seconds(saved.get(key, settings[key]))
             except (TypeError, ValueError):
                 pass
+        if saved.get("ui_language") in i18n.SUPPORTED_UI_LANGUAGES:
+            settings["ui_language"] = saved["ui_language"]
+        saved_spoken = saved.get("spoken_language")
+        if isinstance(saved_spoken, str):
+            norm = i18n.normalize_spoken_language(saved_spoken)
+            if norm is not None:
+                settings["spoken_language"] = norm
     except (OSError, ValueError, TypeError, AttributeError):
         pass
-    for key, arg in (("mode", "mode"), ("threshold_seconds", "auto_threshold_seconds"),
-                     ("chunk_seconds", "chunk_seconds")):
-        value = getattr(args, arg, None)
-        if value is not None:
-            settings[key] = value if key == "mode" else positive_seconds(value)
+    if args is not None:
+        for key, arg in (("mode", "mode"), ("threshold_seconds", "auto_threshold_seconds"),
+                         ("chunk_seconds", "chunk_seconds")):
+            value = getattr(args, arg, None)
+            if value is not None:
+                settings[key] = value if key == "mode" else positive_seconds(value)
+        cli_ui_lang = getattr(args, "ui_language", None)
+        if cli_ui_lang in i18n.SUPPORTED_UI_LANGUAGES:
+            settings["ui_language"] = cli_ui_lang
     atomic_json(path, settings)
     return settings
 
@@ -164,9 +212,17 @@ def make_nonactivating(hwnd):
 class App:
     def __init__(self, args):
         self.args = args
-        self.shortcut_label = args.hotkey.replace("Ctrl", "Strg").replace("Space", "Leertaste")
         self.store = Store(args.data_dir)
         self.settings = load_settings(self.store.root, args)
+        self.ui_lang = i18n.resolve_ui_language(
+            saved=self.settings.get("ui_language"),
+            cli=getattr(args, "ui_language", None),
+        )
+        i18n.set_language(self.ui_lang)
+        self.spoken_lang = effective_spoken_language(self.settings)
+        self.export_enabled = export_dir_configured()
+        self.shortcut_label = i18n.format_hotkey(args.hotkey, self.ui_lang)
+        self._status_spec = None
         self.dock = load_dock(self.store.root, args)
         self.dock_edge = self.dock["edge"]
         self.collapsed = self.dock["collapsed"]
@@ -180,6 +236,7 @@ class App:
         self.busy = False
         self.cancel = threading.Event()
         self.session = None
+        self.sessions = []
         self.target = None
         self.last_external = None
         self.loading = False
@@ -187,14 +244,27 @@ class App:
         self.feedback_until = 0
         self.pipeline_session = None
         self.pipeline_target = None
-        self.diagnostics = {"pid":os.getpid(), "startup":"building", "hotkey":args.hotkey, "hotkey_registered":False,
-                            "hotkey_events":0, "recording_starts":0, "ui_ticks":0, "pipeline_state":"idle",
-                            "automatic_runs":0, "deliveries":0, "settings":dict(self.settings),
-                            "dock":{"edge":self.dock_edge, "collapsed":self.collapsed}}
+        self._runtime_status = runtime_status()
+        self.diagnostics = {
+            "pid": os.getpid(),
+            "startup": "building",
+            "hotkey": args.hotkey,
+            "hotkey_registered": False,
+            "hotkey_events": 0,
+            "recording_starts": 0,
+            "ui_ticks": 0,
+            "pipeline_state": "idle",
+            "automatic_runs": 0,
+            "deliveries": 0,
+            "ui_language": self.ui_lang,
+            "spoken_language": self.spoken_lang,
+            "settings": dict(self.settings),
+            "dock": {"edge": self.dock_edge, "collapsed": self.collapsed},
+        }
         self.save_diagnostics()
         self.root = tk.Tk()
         self.root.withdraw()
-        self.root.title("Sprachball")
+        self.root.title(self.tr("app_name"))
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         try:
@@ -211,17 +281,18 @@ class App:
         self.canvas.bind("<ButtonRelease-1>", self.drag_end)
         self.canvas.bind("<Motion>", self.on_hover)
         self.canvas.bind("<Leave>", self.on_leave)
-        # Rechtsklick öffnet direkt das Einstellungsfenster;
-        # das Schnellmenü bleibt über Umschalt+Rechtsklick erreichbar.
+        # Right-click opens settings directly; Shift+Right-click opens quick menu.
         self.canvas.bind("<Button-3>", lambda e: self.show())
         self.canvas.bind("<Shift-Button-3>", self.show_menu)
         self.drag = None
         self.panel = tk.Toplevel(self.root)
-        self.panel.title("Windows-Sprachball" + (" · TEST" if args.test_mode else ""))
-        panel_height = min(810, max(420, self.root.winfo_screenheight() - 110))
-        panel_width = min(780, max(600, self.root.winfo_screenwidth() - 180))
-        self.panel.geometry(f"{panel_width}x{panel_height}+120+70")
-        self.panel.minsize(580, 420)
+        tk_scale = max(1.0, float(self.root.tk.call("tk", "scaling")) / (96.0 / 72.0))
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        panel_height = min(int(780 * min(tk_scale, 1.25)), max(480, screen_h - 100))
+        panel_width = min(int(760 * min(tk_scale, 1.35)), max(620, screen_w - 80))
+        self.panel.geometry(f"{panel_width}x{panel_height}+80+40")
+        self.panel.minsize(min(620, screen_w - 60), 440)
         self.panel.protocol("WM_DELETE_WINDOW", self.panel.withdraw)
         self.build_panel()
         self.panel.withdraw()
@@ -243,21 +314,34 @@ class App:
         try:
             self.hotkey = win.Hotkey(lambda target: self.events.put(("toggle", target)), args.hotkey)
             self.diagnostics["hotkey_registered"] = True
-            self.status.set(f"{self.shortcut_label}: Aufnahme starten/stoppen. Rechtsklick: Einstellungen.")
+            self.set_status_key("status_ready", shortcut=self.shortcut_label)
         except RuntimeError as exc:
-            self.status.set(str(exc))
+            self.set_status_text(str(exc))
             self.diagnostics["hotkey_error"] = str(exc)
         self.refresh_sessions()
+        self.apply_language()
+        self.set_busy(False)
         self.paint()
         if args.show_panel:
             self.show()
         if self.recovered:
-            self.notify(f"{len(self.recovered)} unterbrochene Aufnahme(n) wiederhergestellt. Rechtsklick auf den Ball öffnet das Fenster zum Prüfen.", "recovered")
+            self.notify(self.tr("status_recovered", count=len(self.recovered)), "recovered")
         if "hotkey_error" in self.diagnostics:
             self.notify(self.diagnostics["hotkey_error"], "error")
         self.diagnostics["startup"] = "ready"
         self.save_diagnostics()
-        self.root.after(100, self.tick)
+        self._tick_after = self.root.after(100, self.tick)
+
+    def tr(self, key, **kwargs):
+        return i18n.t(key, getattr(self, "ui_lang", None), **kwargs)
+
+    def set_status_key(self, key, **kwargs):
+        self._status_spec = (key, kwargs)
+        self.status.set(self.tr(key, **kwargs))
+
+    def set_status_text(self, text):
+        self._status_spec = None
+        self.status.set(text)
 
     def save_diagnostics(self):
         atomic_json(self.store.root / "diagnostics.json", self.diagnostics)
@@ -267,93 +351,340 @@ class App:
         # Keep every action and limitation reachable through a real scrollbar.
         outer = ttk.Frame(self.panel)
         outer.pack(fill="both", expand=True)
-        scroll = tk.Canvas(outer, highlightthickness=0)
-        bar = ttk.Scrollbar(outer, orient="vertical", command=scroll.yview)
-        scroll.configure(yscrollcommand=bar.set)
+        self._scroll = tk.Canvas(outer, highlightthickness=0)
+        bar = ttk.Scrollbar(outer, orient="vertical", command=self._scroll.yview)
+        self._scroll.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
-        scroll.pack(side="left", fill="both", expand=True)
-        f = ttk.Frame(scroll, padding=16)
-        embedded = scroll.create_window((0, 0), window=f, anchor="nw")
-        f.bind("<Configure>", lambda e: scroll.configure(scrollregion=scroll.bbox("all")))
-        scroll.bind("<Configure>", lambda e: scroll.itemconfigure(embedded, width=e.width))
-        ttk.Label(f, text="Sprachball", font=("Segoe UI", 19, "bold")).pack(anchor="w")
-        banner = "TEST: synthetische Datei; Agent-Knopf schreibt nur in isolierten Testeingang." if self.args.test_mode else "Diktate bleiben lokal. Erst 'An Agent übergeben' startet den bestehenden Workflow."
-        ttk.Label(f, text=banner, wraplength=650).pack(anchor="w", pady=(4, 10))
+        self._scroll.pack(side="left", fill="both", expand=True)
+        f = ttk.Frame(self._scroll, padding=16)
+        embedded = self._scroll.create_window((0, 0), window=f, anchor="nw")
+        self._wrap_labels = []
+
+        def _on_canvas_configure(event):
+            self._scroll.itemconfigure(embedded, width=event.width)
+            wrap = max(360, event.width - 42)
+            for lbl in self._wrap_labels:
+                lbl.configure(wraplength=wrap)
+
+        f.bind("<Configure>", lambda e: self._scroll.configure(scrollregion=self._scroll.bbox("all")))
+        self._scroll.bind("<Configure>", _on_canvas_configure)
+
+        def _on_mousewheel(event):
+            if event.widget is self.text:
+                return
+            self._scroll.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+        self.panel.bind("<MouseWheel>", _on_mousewheel)
+
+        # Header row: app title + UI language switcher
+        header = ttk.Frame(f)
+        header.pack(fill="x")
+        self.heading_lbl = ttk.Label(header, text="", font=("Segoe UI", 18, "bold"))
+        self.heading_lbl.pack(side="left", anchor="w")
+
+        lang_box = ttk.Frame(header)
+        lang_box.pack(side="right", anchor="e")
+        self.ui_lang_lbl = ttk.Label(lang_box, text="")
+        self.ui_lang_lbl.pack(side="left", padx=(0, 6))
+        self.ui_lang_var = tk.StringVar(value=self.ui_lang)
+        self.ui_lang_controls = []
+        for code, short_label in (("en", "EN"), ("de", "DE")):
+            rb = ttk.Radiobutton(
+                lang_box,
+                text=short_label,
+                variable=self.ui_lang_var,
+                value=code,
+                command=self.on_ui_language_change,
+            )
+            rb.pack(side="left", padx=(0, 6))
+            self.ui_lang_controls.append(rb)
+
+        self.banner_lbl = ttk.Label(f, text="", wraplength=640)
+        self.banner_lbl.pack(anchor="w", pady=(4, 10))
+        self._wrap_labels.append(self.banner_lbl)
+
+        # Record / Quit row
         row = ttk.Frame(f)
         row.pack(fill="x")
-        self.record_btn = ttk.Button(row, text="Aufnahme starten", command=lambda: self.toggle(self.last_external))
+        self.record_btn = ttk.Button(row, text="", command=lambda: self.toggle(self.last_external))
         self.record_btn.pack(side="left")
-        ttk.Button(row, text="Beenden", command=self.quit).pack(side="right")
-        self.elapsed = tk.StringVar(value="0:00 · lokal gespeichert")
+        self.quit_btn = ttk.Button(row, text="", command=self.quit)
+        self.quit_btn.pack(side="right")
+        self.elapsed = tk.StringVar(value="")
         ttk.Label(row, textvariable=self.elapsed).pack(side="left", padx=12)
+
+        # Audio source row
         self.device = tk.StringVar()
         if self.args.fixture_audio:
-            ttk.Label(f, text="Audioquelle: eigene synthetische Testdatei (keine Mikrofonaufnahme)").pack(anchor="w", pady=6)
+            self.fixture_lbl = ttk.Label(f, text="", wraplength=640)
+            self.fixture_lbl.pack(anchor="w", pady=6)
+            self._wrap_labels.append(self.fixture_lbl)
         else:
-            devices = audio_devices()
+            mic_row = ttk.Frame(f)
+            mic_row.pack(fill="x", pady=6)
+            self.mic_lbl = ttk.Label(mic_row, text="")
+            self.mic_lbl.pack(side="left", padx=(0, 8))
+            try:
+                devices = audio_devices()
+            except RuntimeError:
+                devices = []
             self.device.set(devices[0] if devices else "")
-            self.device_combo = ttk.Combobox(f, textvariable=self.device, values=devices, state="readonly")
-            self.device_combo.pack(fill="x", pady=6)
+            self.device_combo = ttk.Combobox(mic_row, textvariable=self.device, values=devices, state="readonly")
+            self.device_combo.pack(side="left", fill="x", expand=True)
+
+        # Recordings selector
+        rec_row = ttk.Frame(f)
+        rec_row.pack(fill="x", pady=4)
+        self.sessions_lbl = ttk.Label(rec_row, text="")
+        self.sessions_lbl.pack(side="left", padx=(0, 8))
         self.choice = tk.StringVar()
-        self.combo = ttk.Combobox(f, textvariable=self.choice, state="readonly")
-        self.combo.pack(fill="x", pady=6)
+        self.combo = ttk.Combobox(rec_row, textvariable=self.choice, state="readonly")
+        self.combo.pack(side="left", fill="x", expand=True)
         self.combo.bind("<<ComboboxSelected>>", self.select_session)
+
+        # Spoken language selector
+        spoken_row = ttk.Frame(f)
+        spoken_row.pack(fill="x", pady=4)
+        self.spoken_lang_lbl = ttk.Label(spoken_row, text="")
+        self.spoken_lang_lbl.pack(side="left", padx=(0, 8))
+        self.spoken_choice = tk.StringVar()
+        self._spoken_codes = []
+        self.spoken_combo = ttk.Combobox(spoken_row, textvariable=self.spoken_choice, state="readonly", width=28)
+        self.spoken_combo.pack(side="left")
+        self.spoken_combo.bind("<<ComboboxSelected>>", self.on_spoken_language_change)
+
+        # Transcription mode section
+        mode_hdr = ttk.Frame(f)
+        mode_hdr.pack(fill="x", pady=(8, 2))
+        self.mode_lbl = ttk.Label(mode_hdr, text="", font=("Segoe UI", 10, "bold"))
+        self.mode_lbl.pack(side="left")
+
         self.mode = tk.StringVar(value=self.settings["mode"])
         r = ttk.Frame(f)
-        r.pack(fill="x", pady=6)
+        r.pack(fill="x", pady=(2, 4))
         self.mode_controls = []
-        for value, label in (("auto", "Auto"), ("local", "Lokal"), ("gpt-transcribe", "OpenAI API")):
-            control = ttk.Radiobutton(r, text=label, variable=self.mode, value=value, command=self.settings_changed)
-            control.pack(side="left", padx=(0, 10))
+        self.mode_radios = {}
+        for value in ("auto", "local", "gpt-transcribe"):
+            control = ttk.Radiobutton(r, text="", variable=self.mode, value=value, command=self.settings_changed)
+            control.pack(side="left", padx=(0, 12))
             self.mode_controls.append(control)
-        self.transcribe_btn = ttk.Button(r, text="Transkribieren", command=self.start_transcribe)
+            self.mode_radios[value] = control
+        self.transcribe_btn = ttk.Button(r, text="", command=self.start_transcribe)
         self.transcribe_btn.pack(side="right")
+
+        self.mode_overview_lbl = ttk.Label(f, text="", wraplength=640, foreground="#444444")
+        self.mode_overview_lbl.pack(anchor="w", pady=(0, 4))
+        self._wrap_labels.append(self.mode_overview_lbl)
+
+        # Auto threshold row
         r = ttk.Frame(f)
         r.pack(fill="x", pady=4)
-        ttk.Label(r, text="Auto: über Sekunden API:").pack(side="left")
+        self.threshold_lbl = ttk.Label(r, text="")
+        self.threshold_lbl.pack(side="left")
         self.threshold = tk.StringVar(value=f"{self.settings['threshold_seconds']:g}")
-        self.threshold_entry = ttk.Entry(r, textvariable=self.threshold, width=8)
+        self.threshold_entry = ttk.Entry(r, textvariable=self.threshold, width=7)
         self.threshold_entry.pack(side="left", padx=8)
         self.threshold_entry.bind("<Return>", self.settings_changed)
         self.threshold_entry.bind("<FocusOut>", self.settings_changed)
-        ttk.Label(r, text="Kurz lokal, lang API; Einstellungen werden gespeichert.").pack(side="left")
+        self.threshold_hint_lbl = ttk.Label(r, text="", foreground="#555555")
+        self.threshold_hint_lbl.pack(side="left")
+
+        # Cost / active transcription note + actionable setup hint
+        self.cost = tk.StringVar()
+        self.cost_lbl = ttk.Label(f, textvariable=self.cost, wraplength=640)
+        self.cost_lbl.pack(anchor="w", pady=(2, 2))
+        self._wrap_labels.append(self.cost_lbl)
+
+        self.setup_hint = tk.StringVar(value="")
+        self.setup_hint_lbl = ttk.Label(f, textvariable=self.setup_hint, wraplength=640, foreground="#9a4e00")
+        self.setup_hint_lbl.pack(anchor="w", pady=(0, 4))
+        self._wrap_labels.append(self.setup_hint_lbl)
+
+        # Dock edge controls
         r = ttk.Frame(f)
         r.pack(fill="x", pady=4)
-        ttk.Label(r, text="Bildschirmrand:").pack(side="left")
+        self.edge_lbl = ttk.Label(r, text="")
+        self.edge_lbl.pack(side="left")
         self.edge_var = tk.StringVar(value=self.dock_edge)
-        for value, label in (("right", "Rechts"), ("left", "Links")):
-            ttk.Radiobutton(r, text=label, variable=self.edge_var, value=value,
-                            command=lambda v=value: self.set_edge(v)).pack(side="left", padx=(8, 0))
+        self.edge_radios = {}
+        for value in ("right", "left"):
+            rb = ttk.Radiobutton(
+                r,
+                text="",
+                variable=self.edge_var,
+                value=value,
+                command=lambda v=value: self.set_edge(v),
+            )
+            rb.pack(side="left", padx=(8, 0))
+            self.edge_radios[value] = rb
         self.collapsed_var = tk.BooleanVar(value=self.collapsed)
-        ttk.Checkbutton(r, text="Am Rand eingeklappt", variable=self.collapsed_var,
-                        command=lambda: self.set_collapsed(bool(self.collapsed_var.get()))).pack(side="left", padx=(16, 0))
-        self.cost = tk.StringVar()
-        ttk.Label(f, textvariable=self.cost, wraplength=650).pack(anchor="w")
-        self.text = tk.Text(f, height=9, wrap="word", font=("Segoe UI", 11), undo=True)
-        self.text.pack(fill="both", expand=True, pady=10)
+        self.collapsed_chk = ttk.Checkbutton(
+            r,
+            text="",
+            variable=self.collapsed_var,
+            command=lambda: self.set_collapsed(bool(self.collapsed_var.get())),
+        )
+        self.collapsed_chk.pack(side="left", padx=(16, 0))
+
+        # Transcript text box
+        self.text = tk.Text(f, height=6, wrap="word", font=("Segoe UI", 11), undo=True)
+        self.text.pack(fill="both", expand=True, pady=(8, 6))
         self.text.bind("<FocusOut>", lambda e: self.flush_text())
         self.text.bind("<<Modified>>", self.text_changed)
-        self.target_label = tk.StringVar(value="Kein sicheres Zielfeld. Kopieren ist verfügbar.")
-        ttk.Label(f, textvariable=self.target_label, wraplength=650).pack(anchor="w")
+
+        self.target_label = tk.StringVar(value="")
+        self.target_lbl = ttk.Label(f, textvariable=self.target_label, wraplength=640)
+        self.target_lbl.pack(anchor="w")
+        self._wrap_labels.append(self.target_lbl)
+
+        # Primary action buttons
         r = ttk.Frame(f)
-        r.pack(fill="x", pady=8)
-        self.copy_btn = ttk.Button(r, text="Text kopieren", command=self.copy)
+        r.pack(fill="x", pady=(8, 4))
+        self.copy_btn = ttk.Button(r, text="", command=self.copy)
         self.copy_btn.pack(side="left")
-        self.paste_btn = ttk.Button(r, text="In Zielfeld einfügen", command=self.paste)
+        self.paste_btn = ttk.Button(r, text="", command=self.paste)
         self.paste_btn.pack(side="left", padx=6)
-        self.save_btn = ttk.Button(r, text="Audio + Text speichern…", command=self.save)
+        self.save_btn = ttk.Button(r, text="", command=self.save)
         self.save_btn.pack(side="left")
-        self.discard_btn = ttk.Button(r, text="Verwerfen…", command=self.discard)
+        self.discard_btn = ttk.Button(r, text="", command=self.discard)
         self.discard_btn.pack(side="right")
+
+        # Secondary action buttons (optional export only when SPRACHBALL_EXPORT_DIR is set)
         r = ttk.Frame(f)
         r.pack(fill="x", pady=4)
-        self.agent_btn = ttk.Button(r, text="An Agent übergeben…" if not self.args.test_mode else "An TEST-Eingang übergeben…", command=self.send)
-        self.agent_btn.pack(side="left")
-        self.cancel_btn = ttk.Button(r, text="Nach aktuellem Teil pausieren", command=self.cancel.set)
+        self.agent_btn = None
+        if self.export_enabled:
+            self.agent_btn = ttk.Button(r, text="", command=self.send)
+            self.agent_btn.pack(side="left")
+        self.cancel_btn = ttk.Button(r, text="", command=self.cancel.set)
         self.cancel_btn.pack(side="right")
+
         self.status = tk.StringVar()
-        ttk.Label(f, textvariable=self.status, wraplength=650).pack(anchor="w", pady=(10, 0))
-        ttk.Label(f, text="Stoppen transkribiert automatisch und fügt in das gemerkte Feld ein. Gelb: Text liegt in der Zwischenablage.\nKlick auf den Pfeil klappt den Ball schmal am Bildschirmrand ein. Kein Absenden per Enter, keine automatische Agent-Übergabe.", wraplength=650, foreground="#555555").pack(anchor="w", pady=8)
+        self.status_lbl = ttk.Label(f, textvariable=self.status, wraplength=640)
+        self.status_lbl.pack(anchor="w", pady=(8, 0))
+        self._wrap_labels.append(self.status_lbl)
+
+        self.footer_lbl = ttk.Label(f, text="", wraplength=640, foreground="#555555")
+        self.footer_lbl.pack(anchor="w", pady=(6, 4))
+        self._wrap_labels.append(self.footer_lbl)
+
+    def _populate_spoken_languages(self):
+        extra = self.spoken_lang if self.spoken_lang not in {c for c, _, _ in i18n.SPOKEN_LANGUAGES} else None
+        choices = i18n.spoken_language_choices(self.ui_lang, extra_code=extra)
+        self._spoken_codes = [code for code, _ in choices]
+        labels = [label for _, label in choices]
+        self.spoken_combo["values"] = labels
+        idx = self._spoken_codes.index(self.spoken_lang) if self.spoken_lang in self._spoken_codes else 0
+        self.spoken_combo.current(idx)
+
+    def _format_session_entry(self, session):
+        state_key = {
+            "ready": "state_ready",
+            "empty": "state_empty",
+            "recording": "state_recording",
+        }.get(session.get("state"))
+        state_text = self.tr(state_key) if state_key else str(session.get("state", ""))
+        return f"{session['id']} · {session['seconds']:.1f}s · {state_text}"
+
+    def apply_language(self):
+        self.shortcut_label = i18n.format_hotkey(self.args.hotkey, self.ui_lang)
+        self.root.title(self.tr("app_name"))
+        self.panel.title(self.tr("panel_title_test" if self.args.test_mode else "panel_title"))
+        self.heading_lbl.configure(text=self.tr("heading"))
+        self.ui_lang_lbl.configure(text=self.tr("ui_lang_label"))
+        self.ui_lang_var.set(self.ui_lang)
+
+        if self.args.test_mode:
+            banner_key = "banner_test"
+        elif self.export_enabled:
+            banner_key = "banner_export"
+        else:
+            banner_key = "banner_local"
+        self.banner_lbl.configure(text=self.tr(banner_key))
+
+        self.record_btn.configure(text=self.tr("btn_record_stop" if self.capture else "btn_record_start"))
+        self.quit_btn.configure(text=self.tr("btn_quit"))
+        self._update_elapsed()
+
+        if hasattr(self, "fixture_lbl"):
+            self.fixture_lbl.configure(text=self.tr("source_fixture"))
+        if hasattr(self, "mic_lbl"):
+            self.mic_lbl.configure(text=self.tr("source_mic_label"))
+
+        self.sessions_lbl.configure(text=self.tr("sessions_label"))
+        if self.sessions:
+            selected_id = self.session["id"] if self.session else None
+            self.combo["values"] = [self._format_session_entry(s) for s in self.sessions]
+            idx = next((i for i, s in enumerate(self.sessions) if s["id"] == selected_id), 0)
+            self.combo.current(idx)
+
+        self.spoken_lang_lbl.configure(text=self.tr("spoken_lang_label"))
+        self._populate_spoken_languages()
+
+        self.mode_lbl.configure(text=self.tr("mode_label"))
+        self.mode_radios["auto"].configure(text=self.tr("mode_auto"))
+        self.mode_radios["local"].configure(text=self.tr("mode_local"))
+        self.mode_radios["gpt-transcribe"].configure(text=self.tr("mode_api"))
+        self.transcribe_btn.configure(text=self.tr("btn_transcribe"))
+        self.mode_overview_lbl.configure(text=self.tr("mode_overview"))
+
+        self.threshold_lbl.configure(text=self.tr("threshold_label"))
+        self.threshold_hint_lbl.configure(text=self.tr("threshold_hint"))
+
+        self.edge_lbl.configure(text=self.tr("edge_label"))
+        self.edge_radios["right"].configure(text=self.tr("edge_right"))
+        self.edge_radios["left"].configure(text=self.tr("edge_left"))
+        self.collapsed_chk.configure(text=self.tr("chk_collapsed"))
+
+        self.copy_btn.configure(text=self.tr("btn_copy"))
+        self.paste_btn.configure(text=self.tr("btn_paste"))
+        self.save_btn.configure(text=self.tr("btn_save"))
+        self.discard_btn.configure(text=self.tr("btn_discard"))
+        if self.agent_btn is not None:
+            self.agent_btn.configure(text=self.tr("btn_export_test" if self.args.test_mode else "btn_export"))
+        self.cancel_btn.configure(text=self.tr("btn_pause"))
+        self.footer_lbl.configure(text=self.tr("footer_hint"))
+
+        self.update_cost()
+        self.update_setup_hint()
+        self.update_target()
+
+        if self._status_spec is not None:
+            key, kw = self._status_spec
+            if "shortcut" in kw:
+                kw = dict(kw, shortcut=self.shortcut_label)
+            if "paste_shortcut" in kw:
+                kw = dict(kw, paste_shortcut=i18n.format_hotkey("Ctrl+V", self.ui_lang))
+            self._status_spec = (key, kw)
+            self.status.set(self.tr(key, **kw))
+
+        self._paint_key = None
+        self.paint()
+
+    def on_ui_language_change(self):
+        chosen = self.ui_lang_var.get()
+        if chosen not in i18n.SUPPORTED_UI_LANGUAGES or chosen == self.ui_lang:
+            return
+        self.ui_lang = chosen
+        i18n.set_language(self.ui_lang)
+        self.settings["ui_language"] = self.ui_lang
+        atomic_json(self.store.root / "settings.json", self.settings)
+        self.diagnostics["ui_language"] = self.ui_lang
+        self.diagnostics["settings"] = dict(self.settings)
+        self.save_diagnostics()
+        self.apply_language()
+
+    def on_spoken_language_change(self, _event=None):
+        if self.busy or self.capture:
+            return
+        idx = self.spoken_combo.current()
+        if 0 <= idx < len(self._spoken_codes):
+            self.spoken_lang = self._spoken_codes[idx]
+            self.settings["spoken_language"] = self.spoken_lang
+            atomic_json(self.store.root / "settings.json", self.settings)
+            self.diagnostics["spoken_language"] = self.spoken_lang
+            self.diagnostics["settings"] = dict(self.settings)
+            self.save_diagnostics()
 
     def set_pipeline(self, state, session=None):
         self.diagnostics["pipeline_state"] = state
@@ -414,7 +745,7 @@ class App:
         self.apply_dock(save=True)
 
     def notify(self, text, feedback="success"):
-        self.status.set(text)
+        self.set_status_text(text)
         self.feedback = feedback
         self.feedback_until = time.monotonic() + 5
         self.toast_label.configure(text=text, bg=FEEDBACK_COLORS.get(feedback, DOCK_BG))
@@ -484,20 +815,20 @@ class App:
             label = f"{sec // 60}:{sec % 60:02d}"
             return ("rec", phase % 2, sec), color, "stop", label, True
         if self.busy:
-            return ("busy", phase), "#4775c5", ("busy", phase), "BUSY", True
+            return ("busy", phase), "#4775c5", ("busy", phase), self.tr("dock_busy"), True
         if time.monotonic() < self.feedback_until:
             color = FEEDBACK_COLORS.get(self.feedback, "#26b99a")
-            icon, label = {
-                "success": ("✓", "OK"),
-                "error": ("!", "FEHLER"),
-                "copied": ("▣", "KOPIE"),
-                "probable": ("?", "PRÜFEN"),
-                "paused": ("Ⅱ", "PAUSE"),
-                "recovered": ("!", "AUDIO"),
-                "transcribed": ("T", "TEXT"),
-            }.get(self.feedback, ("!", "PRÜFEN"))
-            return ("fb", self.feedback), color, icon, label, True
-        return ("idle",), "#26b99a", "dot", "REC", False
+            icon, key = {
+                "success": ("✓", "dock_ok"),
+                "error": ("!", "dock_error"),
+                "copied": ("▣", "dock_copied"),
+                "probable": ("?", "dock_check"),
+                "paused": ("Ⅱ", "dock_paused"),
+                "recovered": ("!", "dock_audio"),
+                "transcribed": ("T", "dock_text"),
+            }.get(self.feedback, ("!", "dock_check"))
+            return ("fb", self.feedback, self.ui_lang), color, icon, self.tr(key), True
+        return ("idle", self.ui_lang), "#26b99a", "dot", self.tr("dock_rec"), False
 
     def paint(self):
         state_key, color, icon, label, active = self._visual_state()
@@ -553,7 +884,7 @@ class App:
         else:
             self.canvas.create_text(cx, cy, text=icon, fill="white", font=("Segoe UI", 14, "bold"))
 
-        shown_label = "TEST" if self.args.test_mode else label
+        shown_label = self.tr("dock_test") if self.args.test_mode else label
         label_color = "#ff9ea3" if (self.capture and not self.busy and not self.args.test_mode) else "#c5d4e2"
         self.canvas.create_text(cx, 87, text=shown_label, fill=label_color, font=("Segoe UI", 8, "bold"))
 
@@ -576,20 +907,38 @@ class App:
     def show_menu(self, event):
         self.remember_external()
         menu = tk.Menu(self.root, tearoff=False)
-        menu.add_command(label="Fenster öffnen", command=self.show)
-        menu.add_command(label="Aufnahme stoppen" if self.capture else "Aufnahme starten", command=lambda:self.toggle(self.last_external), state="disabled" if self.busy else "normal")
+        menu.add_command(label=self.tr("menu_open"), command=self.show)
+        menu.add_command(
+            label=self.tr("btn_record_stop" if self.capture else "btn_record_start"),
+            command=lambda: self.toggle(self.last_external),
+            state="disabled" if self.busy else "normal",
+        )
         menu.add_separator()
-        menu.add_command(label="Ausklappen" if self.collapsed else "Am Rand einklappen",
-                         command=lambda: self.set_collapsed(not self.collapsed))
+        menu.add_command(
+            label=self.tr("menu_expand" if self.collapsed else "menu_collapse"),
+            command=lambda: self.set_collapsed(not self.collapsed),
+        )
         other_edge = "left" if self.dock_edge == "right" else "right"
-        menu.add_command(label="An linken Rand" if other_edge == "left" else "An rechten Rand",
-                         command=lambda: self.set_edge(other_edge))
+        menu.add_command(
+            label=self.tr("menu_dock_left" if other_edge == "left" else "menu_dock_right"),
+            command=lambda: self.set_edge(other_edge),
+        )
         menu.add_separator()
-        for label, command in (("Text kopieren",self.copy), ("Audio + Text speichern…",self.save),
-                               ("Verwerfen…",self.discard), ("An Agent übergeben…",self.send)):
-            menu.add_command(label=label, command=command, state="disabled" if self.busy or self.capture or not self.session else "normal")
+        items = [
+            (self.tr("btn_copy"), self.copy),
+            (self.tr("btn_save"), self.save),
+            (self.tr("btn_discard"), self.discard),
+        ]
+        if self.export_enabled:
+            items.append((self.tr("btn_export_test" if self.args.test_mode else "btn_export"), self.send))
+        for label, command in items:
+            menu.add_command(
+                label=label,
+                command=command,
+                state="disabled" if self.busy or self.capture or not self.session else "normal",
+            )
         menu.add_separator()
-        menu.add_command(label="Beenden", command=self.quit)
+        menu.add_command(label=self.tr("btn_quit"), command=self.quit)
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -649,6 +998,8 @@ class App:
 
     def show(self):
         self.remember_external()
+        self._runtime_status = runtime_status()
+        self.update_setup_hint()
         self.panel.deiconify()
         self.panel.attributes("-topmost", True)
         self.panel.lift()
@@ -658,12 +1009,16 @@ class App:
     def set_busy(self, value):
         self.busy = value
         state = "disabled" if value or self.capture else "normal"
-        for b in (self.transcribe_btn, self.save_btn, self.discard_btn, self.agent_btn, self.copy_btn):
+        buttons = [self.transcribe_btn, self.save_btn, self.discard_btn, self.copy_btn]
+        if self.agent_btn is not None:
+            buttons.append(self.agent_btn)
+        for b in buttons:
             b.configure(state=state)
         self.record_btn.configure(state="disabled" if value else "normal")
         self.combo.configure(state="disabled" if value or self.capture else "readonly")
+        self.spoken_combo.configure(state="disabled" if value or self.capture else "readonly")
         self.text.configure(state="disabled" if value or self.capture else "normal")
-        self.record_btn.configure(text="Aufnahme stoppen" if self.capture else "Aufnahme starten")
+        self.record_btn.configure(text=self.tr("btn_record_stop" if self.capture else "btn_record_start"))
         self.cancel_btn.configure(state="normal" if value else "disabled")
         for control in self.mode_controls + [self.threshold_entry]:
             control.configure(state=state)
@@ -674,12 +1029,16 @@ class App:
 
     def work(self, function, done):
         self.set_busy(True)
+
         def run():
             try:
                 result = function()
                 self.events.put(("result", (done, result)))
+            except SetupError as exc:
+                self.events.put(("error", str(exc)))
             except Exception as exc:
-                self.events.put(("error", f"Vorgang fehlgeschlagen ({type(exc).__name__}). Aufnahme und Teilergebnisse bleiben lokal gespeichert; Fenster per Rechtsklick öffnen."))
+                self.events.put(("error", self.tr("status_operation_failed", error=type(exc).__name__)))
+
         threading.Thread(target=run, daemon=True).start()
 
     def toggle(self, target):
@@ -687,10 +1046,11 @@ class App:
             return
         if self.capture:
             capture = self.capture
-            self.status.set("Aufnahme wird sicher abgeschlossen…")
+            self.set_status_key("status_stopping")
             session = capture.session
             target = self.pipeline_target
             self.set_pipeline("stopping", session)
+
             def stopped(_):
                 self.capture = None
                 self.set_busy(False)
@@ -701,6 +1061,7 @@ class App:
                     self.notify(self.session["capture_error"], "error")
                     return
                 self.begin_transcription(self.session, target, automatic_delivery=True)
+
             self.work(capture.stop, stopped)
         else:
             self.flush_text()
@@ -714,23 +1075,29 @@ class App:
                 self.capture = Capture(self.store, self.session, self.device.get(), self.args.fixture_audio)
                 self.diagnostics["recording_starts"] += 1
                 self.save_diagnostics()
+            except SetupError as exc:
+                self.store.finalize(self.session)
+                self.capture = None
+                self.set_pipeline("error", self.session)
+                self.notify(str(exc), "error")
+                return
             except Exception as exc:
                 self.store.finalize(self.session)
                 self.capture = None
                 self.set_pipeline("error", self.session)
-                self.notify(f"Aufnahme konnte nicht starten ({type(exc).__name__}). Mikrofon prüfen.", "error")
+                self.notify(self.tr("status_record_failed", error=type(exc).__name__), "error")
                 return
             self.load_text()
             self.set_busy(False)
             self.paint()
-            self.status.set(f"Aufnahme läuft. {self.shortcut_label} oder Ball beendet sie.")
+            self.set_status_key("status_recording", shortcut=self.shortcut_label)
             self.update_target()
 
     def refresh_sessions(self, select=None):
         self.sessions = self.store.sessions()
-        self.combo["values"] = [f"{s['id']} · {s['seconds']:.1f}s · {s['state']}" for s in self.sessions]
+        self.combo["values"] = [self._format_session_entry(s) for s in self.sessions]
         if self.sessions:
-            i = next((i for i,s in enumerate(self.sessions) if s["id"] == select), 0)
+            i = next((i for i, s in enumerate(self.sessions) if s["id"] == select), 0)
             self.combo.current(i)
             self.session = self.sessions[i]
         else:
@@ -778,31 +1145,44 @@ class App:
         except (ValueError, TypeError):
             self.threshold.set(f"{self.settings['threshold_seconds']:g}")
             if event:
-                self.status.set("Auto-Grenze muss eine positive Sekundenzahl sein.")
+                self.set_status_key("status_threshold_invalid")
             return
         self.settings.update(mode=self.mode.get(), threshold_seconds=threshold)
         atomic_json(self.store.root / "settings.json", self.settings)
         self.diagnostics["settings"] = dict(self.settings)
         self.save_diagnostics()
         self.update_cost()
+        self.update_setup_hint()
 
     def update_cost(self):
         model = self.mode.get()
         seconds = self.session["seconds"] if self.session else 0
         if model == "auto":
-            self.cost.set(f"Auto: bis {self.settings['threshold_seconds']:g}s lokal, darüber API. API-Ausfall: lokaler Rückfall. Stoppen startet direkt; keine erneute Kostenabfrage.")
+            self.cost.set(self.tr("cost_auto", threshold=self.settings["threshold_seconds"]))
         elif model == "local":
-            self.cost.set(f"{seconds / 60:.2f} min · lokal · keine API-Kosten. Lange Aufnahmen beanspruchen diesen PC.")
+            self.cost.set(self.tr("cost_local", minutes=seconds / 60))
         else:
             info = cost_info(self.session or {"seconds": 0}, model)
-            self.cost.set(f"{seconds / 60:.2f} min · ca. ${info['estimate_usd']:.5f} bei $0,0045/min (Schätzung). API ist freigegeben; keine erneute Kostenabfrage. Tatsächliche Abrechnung beim Anbieter.")
+            self.cost.set(self.tr("cost_api", minutes=seconds / 60, estimate=info["estimate_usd"]))
+
+    def update_setup_hint(self):
+        if not hasattr(self, "setup_hint"):
+            return
+        status = getattr(self, "_runtime_status", None)
+        key = setup_hint_key(self.mode.get(), status=status)
+        if key:
+            self.setup_hint.set(self.tr(key))
+        else:
+            self.setup_hint.set("")
 
     def update_target(self):
         # The capture was validated at acquisition; expensive UIA revalidation
         # belongs to the background delivery worker, never to the Tk event loop.
         valid = bool(self.target)
         title = getattr(self.target, "title", "")[:65] if valid else ""
-        self.target_label.set(f"Gemerkte Zielstelle: {title} · vor Einfügen erneut geprüft" if valid else "Kein sicheres Zielfeld. Text kopieren und selbst einfügen.")
+        self.target_label.set(
+            self.tr("target_valid", title=title) if valid else self.tr("target_none")
+        )
         self.paste_btn.configure(state="normal" if valid and not self.busy and not self.capture else "disabled")
 
     def start_transcribe(self):
@@ -810,65 +1190,93 @@ class App:
             return
         self.flush_text()
         self.settings_changed()
-        if self.session["text"] and not messagebox.askyesno("Transkript ersetzen", "Den sichtbaren Text neu transkribieren? Vorher bei Bedarf speichern.", parent=self.panel):
+        if self.session["text"] and not messagebox.askyesno(
+            self.tr("dlg_replace_title"), self.tr("dlg_replace_body"), parent=self.panel
+        ):
             return
         self.begin_transcription(self.session, self.target, automatic_delivery=False)
 
     def begin_transcription(self, session, target, automatic_delivery=True):
         if session["seconds"] <= 0:
             self.set_pipeline("empty", session)
-            self.notify("Keine Audiodaten aufgenommen. Mikrofon im Fenster prüfen.", "error")
+            self.notify(self.tr("status_no_audio"), "error")
             return
         self.cancel.clear()
         self.pipeline_session, self.pipeline_target = session, target
         self.diagnostics["automatic_runs"] += 1
         self.set_pipeline("transcribing", session)
-        self.status.set("Transkription läuft… Audio bleibt lokal gesichert.")
+        self.set_status_key("status_transcribing")
         mode = self.mode.get()
         threshold, chunk = self.settings["threshold_seconds"], self.settings["chunk_seconds"]
+        spoken_lang = getattr(self, "spoken_lang", None)
+        if spoken_lang is None:
+            spoken_lang = effective_spoken_language(self.settings)
+
         def done(_):
             # Session selection remains blocked for the entire stop/transcribe/deliver chain.
             self.session = session
             self.load_text()
+            if hasattr(self, "setup_hint"):
+                self._runtime_status = runtime_status()
+                self.update_setup_hint()
             if self.cancel.is_set():
                 self.set_pipeline("paused", session)
-                self.notify("Pausiert. Audio und vorhandene Teilergebnisse bleiben gespeichert.", "paused")
+                self.notify(self.tr("status_paused"), "paused")
             elif not session.get("text", "").strip():
                 self.set_pipeline("empty_transcript", session)
-                self.notify("Kein Text erkannt. Audio bleibt gespeichert.", "error")
+                self.notify(self.tr("status_empty_transcript"), "error")
             elif automatic_delivery:
                 self.begin_delivery(session, target)
             else:
                 self.set_pipeline("transcribed", session)
-                self.notify("Transkription gespeichert.", "transcribed")
-        self.work(lambda: transcribe_automatic(self.store, session, mode=mode,
-                    threshold_seconds=threshold, chunk_seconds=chunk,
-                    progress=lambda i,n:self.events.put(("progress", f"Teil {i+1}/{n} wird transkribiert…")),
-                    cancel=self.cancel), done)
+                self.notify(self.tr("status_transcribed"), "transcribed")
+
+        self.work(
+            lambda: transcribe_automatic(
+                self.store,
+                session,
+                mode=mode,
+                threshold_seconds=threshold,
+                chunk_seconds=chunk,
+                language=spoken_lang,
+                progress=lambda i, n: self.events.put(
+                    ("progress", self.tr("status_transcribing_part", current=i + 1, total=n))
+                ),
+                cancel=self.cancel,
+            ),
+            done,
+        )
 
     def begin_delivery(self, session, target):
         self.set_pipeline("delivering", session)
-        self.status.set("Text wird in das gemerkte Zielfeld eingefügt…")
+        self.set_status_key("status_delivering")
         self.target = target
         text = session["text"]
+
         def done(result):
             status = result.get("status", "copied")
-            evidence = {key:result[key] for key in ("status", "verified", "method", "reason") if key in result}
+            evidence = {key: result[key] for key in ("status", "verified", "method", "reason") if key in result}
             self.diagnostics["delivery"] = evidence
             self.diagnostics["deliveries"] += 1
             session["delivery"] = evidence
             self.store.save(session)
             self.set_pipeline(status, session)
-            self.notify(result.get("message") or {"inserted":"Text eingefügt.", "probable":"Einfügen gesendet; Ziel bitte prüfen. Text auch kopiert.", "copied":"Text kopiert. Im gewünschten Feld Strg+V drücken."}.get(status,"Text verarbeitet."),
-                        "success" if status == "inserted" else status)
-        self.work(lambda:win.deliver_text(target, text, owner=0), done)
+            paste_key = i18n.format_hotkey("Ctrl+V", getattr(self, "ui_lang", None))
+            fallback_msg = {
+                "inserted": self.tr("status_inserted"),
+                "probable": self.tr("status_probable"),
+                "copied": self.tr("status_copied_paste", paste_shortcut=paste_key),
+            }.get(status, self.tr("status_processed"))
+            self.notify(result.get("message") or fallback_msg, "success" if status == "inserted" else status)
+
+        self.work(lambda: win.deliver_text(target, text, owner=0), done)
 
     def copy(self):
         try:
             win.clipboard_copy(self.text.get("1.0", "end-1c"), self.panel.winfo_id())
-            self.status.set("Text kopiert.")
+            self.set_status_key("status_copied")
         except RuntimeError as exc:
-            self.status.set(str(exc))
+            self.set_status_text(str(exc))
 
     def paste(self):
         if self.busy or self.capture or not self.session:
@@ -882,36 +1290,55 @@ class App:
         if not self.session or self.session["seconds"] <= 0:
             return
         self.flush_text()
-        dest = filedialog.asksaveasfilename(parent=self.panel, defaultextension=".wav", initialfile=self.session["id"]+".wav", filetypes=[("WAV-Audio", "*.wav")])
+        dest = filedialog.asksaveasfilename(
+            parent=self.panel,
+            defaultextension=".wav",
+            initialfile=self.session["id"] + ".wav",
+            filetypes=[(self.tr("dlg_save_filetype"), "*.wav")],
+        )
         if dest:
             try:
                 self.store.export(self.session, dest)
-                self.status.set("Audio und vorhandener Text exportiert. Lokales Original bleibt erhalten.")
+                self.set_status_key("status_saved")
             except (ValueError, OSError) as exc:
-                self.status.set(f"Speichern nicht vollständig ({type(exc).__name__}). Existierende Dateien werden nicht ersetzt; Original bleibt lokal.")
+                self.set_status_key("status_save_failed", error=type(exc).__name__)
 
     def discard(self):
         if self.busy or self.capture:
             return
-        if self.session and messagebox.askyesno("Lokales Diktat verwerfen", "Diese lokale Aufnahme und ihr Text werden verworfen. Bereits exportierte Dateien oder Agent-Übergaben bleiben bestehen. Wirklich verwerfen?", parent=self.panel):
+        if self.session and messagebox.askyesno(
+            self.tr("dlg_discard_title"), self.tr("dlg_discard_body"), parent=self.panel
+        ):
             self.store.discard(self.session)
             self.refresh_sessions()
-            self.status.set("Lokale Aufnahme verworfen.")
+            self.set_status_key("status_discarded")
 
     def send(self):
-        if self.busy or self.capture:
+        if not self.export_enabled or self.busy or self.capture:
             return
         if not self.session or self.session["seconds"] <= 0:
             return
         self.flush_text()
         if self.session.get("agent_export"):
-            self.status.set("Diese Aufnahme wurde bereits übergeben. Kein zweiter Auftrag.")
+            self.set_status_key("status_already_exported")
             return
-        question = "Audio nur in den isolierten Testeingang exportieren? Kein echter Agent wird ausgelöst." if self.args.test_mode else "Diese AUDIO-Aufnahme an den Sprachnotizen-Agenten übergeben?\n\nSie wird in den bestehenden überwachten Eingang kopiert, dort lokal neu abgetippt und nach dem bisherigen Ablauf verarbeitet. Der hier bearbeitete Text wird nicht mitgesendet. Das startet einen Agent-Auftrag."
-        if messagebox.askyesno("Agent-Übergabe bestätigen", question, parent=self.panel):
+        question = self.tr("dlg_export_body_test" if self.args.test_mode else "dlg_export_body")
+        if messagebox.askyesno(self.tr("dlg_export_title"), question, parent=self.panel):
             session = self.session
-            self.work(lambda: handoff(self.store, session, self.args.agent_inbox, confirmed=True, test_mode=self.args.test_mode),
-                      lambda _: self.status.set("An isolierten TEST-Eingang exportiert; kein Agent-Auftrag." if self.args.test_mode else "Audio im bestehenden Agent-Eingang veröffentlicht. Verarbeitung erfolgt durch den vorhandenen Wächter."))
+            self.work(
+                lambda: handoff(self.store, session, self.args.agent_inbox, confirmed=True, test_mode=self.args.test_mode),
+                lambda _: self.set_status_key("status_exported_test" if self.args.test_mode else "status_exported"),
+            )
+
+    def _update_elapsed(self):
+        if self.capture:
+            seconds = self.capture.seconds
+            time_str = f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
+            self.elapsed.set(self.tr("elapsed_recording", time=time_str))
+        else:
+            seconds = self.session["seconds"] if self.session else 0
+            time_str = f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
+            self.elapsed.set(self.tr("elapsed_saved", time=time_str))
 
     def tick(self):
         try:
@@ -922,7 +1349,7 @@ class App:
                     self.save_diagnostics()
                     self.toggle(data)
                 elif kind == "progress":
-                    self.status.set(data)
+                    self.set_status_text(data)
                 elif kind == "result":
                     self.set_busy(False)
                     callback, result = data
@@ -930,19 +1357,14 @@ class App:
                 elif kind == "error":
                     self.set_busy(False)
                     self.load_text()
-                    self.status.set(data)
+                    self.set_status_text(data)
                     self.set_pipeline("error", self.pipeline_session)
                     self.notify(data, "error")
         except queue.Empty:
             pass
-        if self.capture:
-            seconds = self.capture.seconds
-            self.elapsed.set(f"{int(seconds)//60}:{int(seconds)%60:02d} · Audio laufend lokal gesichert")
-            if self.capture.process.poll() is not None and not self.busy:
-                self.toggle(None)
-        else:
-            seconds = self.session["seconds"] if self.session else 0
-            self.elapsed.set(f"{int(seconds)//60}:{int(seconds)%60:02d} · lokal gespeichert")
+        self._update_elapsed()
+        if self.capture and self.capture.process.poll() is not None and not self.busy:
+            self.toggle(None)
         self.paint()
         self.diagnostics["ui_ticks"] += 1
         if self.diagnostics["ui_ticks"] % 50 == 0:
@@ -953,12 +1375,12 @@ class App:
                 if abs(self.root.winfo_x() - sx) > 2 or abs(self.root.winfo_y() - sy) > 2:
                     self.apply_dock(save=False, work_area=area)
             self.save_diagnostics()
-        self.root.after(100, self.tick)
+        self._tick_after = self.root.after(100, self.tick)
 
     def quit(self):
         if self.busy:
             self.cancel.set()
-            self.status.set("Bitte laufenden Teil abwarten; Wiederanlauf bleibt erhalten.")
+            self.set_status_key("status_wait_to_quit")
             return
         if self.capture:
             self.capture.stop()
@@ -966,34 +1388,48 @@ class App:
         self.flush_text()
         if self.hotkey:
             self.hotkey.close()
+        if getattr(self, "_tick_after", None):
+            try:
+                self.root.after_cancel(self._tick_after)
+            except tk.TclError:
+                pass
         self.root.destroy()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Sprachball")
-    parser.add_argument("--agent-inbox", type=Path, default=DEFAULT_INBOX)
+    parser.add_argument("--agent-inbox", type=Path, default=None)
     parser.add_argument("--test-mode", action="store_true")
     parser.add_argument("--fixture-audio", type=Path)
-    parser.add_argument("--show-panel", action="store_true", help="Fenster beim Start ausdrücklich anzeigen")
+    parser.add_argument("--show-panel", action="store_true", help="Open the settings window on launch")
     parser.add_argument("--hotkey", choices=["Ctrl+Alt+F9", "Ctrl+Alt+Space"], default="Ctrl+Alt+F9")
+    parser.add_argument("--ui-language", choices=["en", "de"], default=None,
+                        help="Override UI language (en or de); defaults to Windows display language")
     parser.add_argument("--mode", choices=["auto", "local", "gpt-transcribe"], default=None,
-                        help="Gespeicherte Strategie überschreiben; Standard beim ersten Start: auto")
+                        help="Override saved transcription strategy; default on first launch: auto")
     parser.add_argument("--auto-threshold-seconds", type=positive_seconds, default=None,
-                        help="Auto-Grenze: bis einschließlich lokal, darüber API (Standard 60)")
+                        help="Auto threshold: local up to this many seconds, API above (default 60)")
     parser.add_argument("--chunk-seconds", type=positive_seconds, default=None,
-                        help="Transkriptions-Teilgröße, Standard 60 Sekunden")
+                        help="Transcription chunk size in seconds (default 60)")
     parser.add_argument("--edge", choices=["left", "right"], default=None,
-                        help="Bildschirmrand überschreiben (left oder right)")
+                        help="Override screen edge (left or right)")
     parser.add_argument("--collapsed", dest="collapsed", action="store_true", default=None,
-                        help="Eingeklappt am Bildschirmrand starten")
+                        help="Start collapsed at the screen edge")
     parser.add_argument("--expanded", dest="collapsed", action="store_false",
-                        help="Ausgeklappt am Bildschirmrand starten")
+                        help="Start expanded at the screen edge")
     args = parser.parse_args()
+    i18n.set_language(i18n.resolve_ui_language(cli=args.ui_language))
+    if args.agent_inbox is None:
+        if args.test_mode:
+            resolved_data = args.data_dir.resolve()
+            args.agent_inbox = resolved_data.parent / (resolved_data.name + "-export")
+        else:
+            args.agent_inbox = DEFAULT_INBOX
     if args.fixture_audio and not args.test_mode:
-        parser.error("--fixture-audio erfordert --test-mode")
+        parser.error(i18n.t("err_cli_fixture_requires_test"))
     if args.test_mode and args.agent_inbox.resolve() == DEFAULT_INBOX.resolve():
-        parser.error("--test-mode erfordert eigenen isolierten --agent-inbox")
+        parser.error(i18n.t("err_cli_test_requires_isolated"))
     # One process per storage root. No shared PID file and no foreign termination.
     mutex_name = "Local\\Sprachball-" + hashlib.sha256(str(args.data_dir.resolve()).lower().encode()).hexdigest()[:24]
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -1001,7 +1437,7 @@ def main():
     kernel.CreateMutexW.restype = ctypes.c_void_p
     handle = kernel.CreateMutexW(None, False, mutex_name)
     if not handle or ctypes.get_last_error() == 183:
-        raise SystemExit("Dieser Sprachball-Speicher ist bereits geöffnet.")
+        raise SystemExit(i18n.t("status_already_running"))
     try:
         app = App(args)
         app.root.mainloop()

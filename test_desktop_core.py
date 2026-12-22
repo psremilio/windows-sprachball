@@ -88,7 +88,7 @@ class CoreTests(unittest.TestCase):
     def test_nonempty_microphone_stream_abort_warns_and_preserves_audio(self):
         capture = self.synthetic_capture_stop(1,1,False)
         self.assertEqual(self.s["capture_end"],"unexpected_stream_end")
-        self.assertIn("unterbrochen",self.s["capture_error"])
+        self.assertRegex(self.s["capture_error"], r"(unterbrochen|unexpectedly)")
         capture.process.terminate.assert_not_called()
 
     def test_normal_manual_stop_ignores_expected_termination_exit_code(self):
@@ -130,7 +130,7 @@ class CoreTests(unittest.TestCase):
         resume = Stub()
         core.transcribe(self.store, persisted, "gpt-transcribe", client=resume)
         self.assertEqual(len(resume.calls), 2)
-        self.assertEqual(resume.calls[0], {"model":"gpt-transcribe", "languages":["de"], "response_format":"json"})
+        self.assertEqual(resume.calls[0], {"model":"gpt-transcribe", "response_format":"json"})
         again = Stub()
         core.transcribe(self.store, persisted, "gpt-transcribe", client=again)
         self.assertEqual(again.calls, [])
@@ -204,7 +204,10 @@ class CoreTests(unittest.TestCase):
     def test_installed_openai_sdk_offline_multipart_contract(self):
         # Exercise the actual installed SDK, with an in-memory HTTP transport.
         # No environment key is read, and offline.invalid is never contacted.
-        import httpx2
+        try:
+            import httpx2 as httpx_mod
+        except ImportError:
+            import httpx as httpx_mod
         from openai import OpenAI
         self.audio()
         calls = []
@@ -217,10 +220,10 @@ class CoreTests(unittest.TestCase):
             self.assertIn(b'\r\n\r\nde\r\n', body)
             self.assertIn(b'RIFF', body)
             calls.append(request.url.path)
-            return httpx2.Response(200, json={"text":"Offline SDK Testtext"})
+            return httpx_mod.Response(200, json={"text":"Offline SDK Testtext"})
         client = OpenAI(api_key="sk-synthetic-offline-not-a-real-key", base_url="https://offline.invalid/v1",
-                        max_retries=0, http_client=httpx2.Client(transport=httpx2.MockTransport(handle)))
-        text = core.transcribe(self.store, self.s, "gpt-transcribe", client=client)
+                        max_retries=0, http_client=httpx_mod.Client(transport=httpx_mod.MockTransport(handle)))
+        text = core.transcribe(self.store, self.s, "gpt-transcribe", client=client, language="de")
         self.assertEqual(text,"Offline SDK Testtext")
         self.assertEqual(calls,["/v1/audio/transcriptions"])
 

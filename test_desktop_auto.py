@@ -93,7 +93,7 @@ class AutomaticTests(unittest.TestCase):
         self.assertEqual(progress, [(i, len(client.calls)) for i in range(len(client.calls))])
         for call in client.calls:
             self.assertEqual({k: v for k, v in call.items() if k != "frames"},
-                             {"model": "gpt-transcribe", "languages": ["de"], "response_format": "json"})
+                             {"model": "gpt-transcribe", "response_format": "json"})
         self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), digest)
         self.assertTrue(source.with_name("capture.pcm").exists())
         self.assertFalse(source.with_name("chunk.wav").exists())
@@ -173,7 +173,7 @@ class AutomaticTests(unittest.TestCase):
         source = self.audio(181)
         client = Client(fail_at=2)
         with patch.object(core, "local_text", side_effect=RuntimeError("FAKE_SECRET_MUST_NOT_LEAK")):
-            with self.assertRaisesRegex(RuntimeError, "Teilergebnisse") as error:
+            with self.assertRaisesRegex(RuntimeError, r"(Teilergebnisse|partial results)") as error:
                 core.transcribe_automatic(self.store, self.session, client=client)
         self.assertNotIn("FAKE_SECRET", str(error.exception))
         self.assertEqual(self.session["text"], "API 1")

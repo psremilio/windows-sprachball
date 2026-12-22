@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import desktop
+import desktop_i18n as i18n
 
 
 class FlowTests(unittest.TestCase):
@@ -67,7 +68,7 @@ class FlowTests(unittest.TestCase):
         deliver.assert_called_once_with(target,session["text"],owner=0)
         self.assertEqual(app.diagnostics["delivery"],{"status":"inserted","verified":True})
         self.assertNotIn("text",app.diagnostics["delivery"])
-        app.notify.assert_called_once_with("Text eingefügt.","success")
+        app.notify.assert_called_once_with(i18n.t("status_inserted"), "success")
 
     def test_cancel_preserves_partial_and_does_not_deliver(self):
         app = self.app()
@@ -113,7 +114,7 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(desktop.load_settings(root,args),desktop.DEFAULT_SETTINGS)
             args = SimpleNamespace(mode="local",auto_threshold_seconds=75,chunk_seconds=45)
             chosen = desktop.load_settings(root,args)
-            self.assertEqual(chosen,{"mode":"local","threshold_seconds":75,"chunk_seconds":45})
+            self.assertEqual(chosen,{"mode":"local","threshold_seconds":75,"chunk_seconds":45,"ui_language":None,"spoken_language":None})
             self.assertEqual(desktop.load_settings(root,SimpleNamespace()),chosen)
 
     def test_invalid_settings_fail_back_to_finite_positive_defaults(self):
